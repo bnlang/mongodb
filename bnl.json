@@ -1,0 +1,9 @@
+{
+    "name":        "mongodb",
+    "version":     "0.1.0",
+    "description": "MongoDB driver — pure bnl over net + tls + crypto.",
+    "license":     "MIT",
+    "repository":  "https://github.com/bnlang/mongodb",
+    "main":        "index.bnl",
+    "dependencies": {}
+}

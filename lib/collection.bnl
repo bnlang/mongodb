@@ -1,0 +1,180 @@
+import "./state.bnl"    as state_mod;
+import "./objectid.bnl" as objectid;
+
+function _run(st, db_name, cmd) {
+    return Future(function (resolve, reject) {
+        if (st.state == state_mod.STATE_CLOSED) {
+            reject("mongo: connection is closed");
+            return;
+        }
+        if (st.state != state_mod.STATE_IDLE) {
+            reject("mongo: another command is in flight (state=" + st.state + ")");
+            return;
+        }
+        cmd["$db"]  = db_name;
+        st.state    = state_mod.STATE_COMMAND;
+        st.resolve  = resolve;
+        st.reject   = reject;
+        state_mod.send(st, cmd);
+    });
+}
+
+function _is_zero(v) {
+    if (v == null) { return true; }
+    if (v == 0)    { return true; }
+    if (type(v) == "map" and v["$numberLong"] == "0") { return true; }
+    return false;
+}
+
+function _drain_cursor(st, db_name, col_name, first_reply) {
+    return Future(function (resolve, reject) {
+        var rows      = [];
+        var cursor    = first_reply.cursor;
+        var batch     = cursor.firstBatch;
+        var i = 0;
+        while (i < batch.length) { rows.push(batch[i]); i = i + 1; }
+        var cursor_id = cursor.id;
+
+        function step() {}
+        step = function () {
+            if (_is_zero(cursor_id)) { resolve(rows); return; }
+            _run(st, db_name, {
+                getMore:    cursor_id,
+                collection: col_name
+            }).next(function (reply) {
+                var nb = reply.cursor.nextBatch;
+                var j = 0;
+                while (j < nb.length) { rows.push(nb[j]); j = j + 1; }
+                cursor_id = reply.cursor.id;
+                step();
+            }, reject);
+        };
+        step();
+    });
+}
+
+function build(st, db_name, col_name) {
+    return {
+        name: col_name,
+
+        insert_one: function (doc) {
+            if (doc["_id"] == null) { doc["_id"] = objectid.new_oid(); }
+            return _run(st, db_name, {
+                insert:    col_name,
+                documents: [doc]
+            }).next(function (reply) {
+                return { inserted_id: doc["_id"], n: reply.n };
+            });
+        },
+
+        insert_many: function (docs) {
+            var i = 0;
+            while (i < docs.length) {
+                if (docs[i]["_id"] == null) { docs[i]["_id"] = objectid.new_oid(); }
+                i = i + 1;
+            }
+            return _run(st, db_name, {
+                insert:    col_name,
+                documents: docs
+            }).next(function (reply) {
+                var ids = [];
+                var k = 0;
+                while (k < docs.length) { ids.push(docs[k]["_id"]); k = k + 1; }
+                return { inserted_ids: ids, n: reply.n };
+            });
+        },
+
+        find: function (filter = null, opts = null) {
+            var cmd = { find: col_name };
+            if (filter != null) { cmd["filter"]     = filter; }
+            if (opts != null) {
+                if (opts.projection != null) { cmd["projection"] = opts.projection; }
+                if (opts.sort       != null) { cmd["sort"]       = opts.sort;       }
+                if (opts.limit      != null) { cmd["limit"]      = opts.limit;      }
+                if (opts.skip       != null) { cmd["skip"]       = opts.skip;       }
+                if (opts.batch_size != null) { cmd["batchSize"]  = opts.batch_size; }
+            }
+            return _run(st, db_name, cmd).next(function (reply) {
+                return _drain_cursor(st, db_name, col_name, reply);
+            });
+        },
+
+        find_one: function (filter = null, opts = null) {
+            var cmd = { find: col_name, limit: 1 };
+            if (filter != null) { cmd["filter"]     = filter; }
+            if (opts != null and opts.projection != null) {
+                cmd["projection"] = opts.projection;
+            }
+            return _run(st, db_name, cmd).next(function (reply) {
+                var batch = reply.cursor.firstBatch;
+                if (batch.length == 0) { return null; }
+                return batch[0];
+            });
+        },
+
+        update_one: function (filter, update) {
+            return _run(st, db_name, {
+                update:  col_name,
+                updates: [{ q: filter, u: update, multi: false }]
+            }).next(function (reply) {
+                return { matched: reply.n, modified: reply.nModified };
+            });
+        },
+
+        update_many: function (filter, update) {
+            return _run(st, db_name, {
+                update:  col_name,
+                updates: [{ q: filter, u: update, multi: true }]
+            }).next(function (reply) {
+                return { matched: reply.n, modified: reply.nModified };
+            });
+        },
+
+        replace_one: function (filter, replacement) {
+            return _run(st, db_name, {
+                update:  col_name,
+                updates: [{ q: filter, u: replacement, multi: false }]
+            }).next(function (reply) {
+                return { matched: reply.n, modified: reply.nModified };
+            });
+        },
+
+        delete_one: function (filter) {
+            return _run(st, db_name, {
+                delete:  col_name,
+                deletes: [{ q: filter, limit: 1 }]
+            }).next(function (reply) {
+                return { deleted: reply.n };
+            });
+        },
+
+        delete_many: function (filter) {
+            return _run(st, db_name, {
+                delete:  col_name,
+                deletes: [{ q: filter, limit: 0 }]
+            }).next(function (reply) {
+                return { deleted: reply.n };
+            });
+        },
+
+        count_documents: function (filter = null) {
+            var cmd = { count: col_name };
+            if (filter != null) { cmd["query"] = filter; }
+            return _run(st, db_name, cmd).next(function (reply) { return reply.n; });
+        },
+
+        aggregate: function (pipeline, opts = null) {
+            var cmd = { aggregate: col_name, pipeline: pipeline, cursor: {} };
+            if (opts != null and opts.batch_size != null) {
+                cmd["cursor"] = { batchSize: opts.batch_size };
+            }
+            return _run(st, db_name, cmd).next(function (reply) {
+                return _drain_cursor(st, db_name, col_name, reply);
+            });
+        },
+
+        drop: function () {
+            return _run(st, db_name, { drop: col_name });
+        }
+    };
+}

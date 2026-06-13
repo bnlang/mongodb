@@ -1,0 +1,114 @@
+import "crypto"     as crypto;
+import "math"       as math;
+import "./bits.bnl" as bits;
+
+function _xor_bytes(a, b) {
+    var out = "";
+    var i = 0;
+    while (i < a.byte_length) {
+        var x = 0;
+        var bit = 1;
+        var k = 0;
+        var ba = a.byte_at(i);
+        var bb = b.byte_at(i);
+        while (k < 8) {
+            if ((math.floor(ba / bit) % 2) != (math.floor(bb / bit) % 2)) {
+                x = x + bit;
+            }
+            bit = bit * 2;
+            k = k + 1;
+        }
+        out = out + chr(x);
+        i = i + 1;
+    }
+    return out;
+}
+
+function _escape_saslname(name) {
+    var out = "";
+    var i = 0;
+    while (i < name.byte_length) {
+        var b = name.byte_at(i);
+        if      (b == 44) { out = out + "=2C"; }      // ','
+        else if (b == 61) { out = out + "=3D"; }      // '='
+        else              { out = out + chr(b);  }
+        i = i + 1;
+    }
+    return out;
+}
+
+function _parse_kv(s) {
+    var out = {};
+    var i = 0;
+    while (i < s.byte_length) {
+        var eq = i;
+        while (eq < s.byte_length and s.byte_at(eq) != 61) { eq = eq + 1; }
+        if (eq >= s.byte_length) { throw "scram: malformed key=value pair"; }
+        var key = s.byte_slice(i, eq);
+        var j   = eq + 1;
+        while (j < s.byte_length and s.byte_at(j) != 44) { j = j + 1; }
+        out[key] = s.byte_slice(eq + 1, j);
+        i = j + 1;
+    }
+    return out;
+}
+
+function _starts_with(s, prefix) {
+    if (s.byte_length < prefix.byte_length) { return false; }
+    return s.byte_slice(0, prefix.byte_length) == prefix;
+}
+
+function new_session(username, password) {
+    return {
+        username:          username,
+        password:          password,
+        client_nonce:      crypto.b64_encode(crypto.random_bytes(24)),
+        client_first_bare: null,
+        salted_password:   null,
+        auth_message:      null
+    };
+}
+
+function client_first(s) {
+    s.client_first_bare = "n=" + _escape_saslname(s.username) + ",r=" + s.client_nonce;
+    return "n,," + s.client_first_bare;
+}
+
+function client_final(s, server_first) {
+    var p              = _parse_kv(server_first);
+    var combined_nonce = p["r"];
+    var salt           = crypto.b64_decode(p["s"]);
+    var iters          = to_number(p["i"]);
+
+    if (!_starts_with(combined_nonce, s.client_nonce)) {
+        throw "scram: server nonce does not extend client nonce";
+    }
+
+    s.salted_password = crypto.pbkdf2("sha256", s.password, salt, iters, 32);
+    var client_key    = crypto.hex_decode(crypto.hmac("sha256", s.salted_password, "Client Key"));
+    var stored_key    = crypto.hex_decode(crypto.hash("sha256", client_key));
+
+    // base64("n,,") = "biws" (gs2-cbind-flag + authzid).
+    var no_proof    = "c=biws,r=" + combined_nonce;
+    s.auth_message  = s.client_first_bare + "," + server_first + "," + no_proof;
+
+    var client_sig  = crypto.hex_decode(crypto.hmac("sha256", stored_key, s.auth_message));
+    var proof       = _xor_bytes(client_key, client_sig);
+    return no_proof + ",p=" + crypto.b64_encode(proof);
+}
+
+function verify_server_final(s, server_final) {
+    var p          = _parse_kv(server_final);
+    var v_b64      = p["v"];
+    if (v_b64 == null) {
+        var e = p["e"];
+        if (e != null) { throw "scram: server reported error: " + e; }
+        throw "scram: server-final missing 'v' signature field";
+    }
+    var server_key = crypto.hex_decode(crypto.hmac("sha256", s.salted_password, "Server Key"));
+    var expected   = crypto.hex_decode(crypto.hmac("sha256", server_key,        s.auth_message));
+    if (!crypto.equals(expected, crypto.b64_decode(v_b64))) {
+        throw "scram: server signature mismatch (auth failure)";
+    }
+    return true;
+}

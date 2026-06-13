@@ -1,0 +1,99 @@
+import "net"                as net;
+import "tls"                as tls;
+import "sys"                as sys;
+import "./lib/state.bnl"    as state_mod;
+import "./lib/pump.bnl"     as pump;
+import "./lib/client.bnl"   as client_mod;
+import "./lib/pool.bnl"     as pool_mod;
+import "./lib/objectid.bnl" as oid_mod;
+import "./lib/bson.bnl"     as bson_mod;
+import "./lib/uri.bnl"      as uri_mod;
+
+function version() { return "0.1.0"; }
+
+function _os_type() {
+    if (sys.platform == "windows") { return "Windows"; }
+    if (sys.platform == "macos")   { return "Darwin";  }
+    if (sys.platform == "linux")   { return "Linux";   }
+    return "Unknown";
+}
+
+function connect(uri_or_opts) {
+    return Future(function (resolve, reject) {
+        var opts = uri_or_opts;
+        if (type(opts) == "string") {
+            try { opts = uri_mod.parse(opts); }
+            catch (e) { reject(e); return; }
+        }
+        if (opts == null) { opts = {}; }
+        var host = opts.host;
+        if (host == null) { host = "127.0.0.1"; }
+        var port = opts.port;
+        if (port == null) { port = 27017; }
+
+        var n_opts = {
+            host:         host,
+            port:         port,
+            user:         opts.user,
+            password:     opts.password,
+            auth_source:  opts.auth_source,
+            ssl:          opts.ssl,
+            ssl_verify:   opts.ssl_verify
+        };
+
+        function setup(conn, is_secure) {
+            var st = state_mod.new_conn_state(conn, n_opts);
+            st.is_secure = is_secure;
+            st.resolve   = function (_ignored) {
+                resolve(client_mod.build_client(st));
+            };
+            st.reject    = reject;
+            conn.on_data(function (chunk) { pump.on_data(st, chunk); });
+            conn.on_end (function ()      { pump.on_end (st);        });
+
+            var hello = {
+                hello:   1,
+                "$db":   "admin",
+                client: {
+                    application: { name: "bnl-mongo" },
+                    driver:      { name: "bnl-mongo", version: version() },
+                    os: {
+                        type:         _os_type(),
+                        architecture: sys.arch
+                    }
+                }
+            };
+            if (n_opts.user != null and n_opts.user != "") {
+                var adb = n_opts.auth_source;
+                if (adb == null) { adb = "admin"; }
+                hello["saslSupportedMechs"] = adb + "." + n_opts.user;
+            }
+            state_mod.send(st, hello);
+        }
+
+        net.tcp_connect(host, port, function (err, raw) {
+            if (err != null) {
+                reject("mongo.connect: TCP " + host + ":" + str(port) + ": " + err);
+                return;
+            }
+            if (n_opts.ssl == true) {
+                var verify = true;
+                if (n_opts.ssl_verify == false) { verify = false; }
+                tls.connect_upgrade(raw, host, function (uerr, secure) {
+                    if (uerr != null) {
+                        reject("mongo.connect: TLS upgrade: " + str(uerr));
+                        return;
+                    }
+                    setup(secure, true);
+                }, { verify: verify });
+            } else {
+                setup(raw, false);
+            }
+        });
+    });
+}
+
+function pool(opts) { return pool_mod.build(opts, connect); }
+function new_object_id()         { return oid_mod.new_oid(); }
+function encode_bson(doc)        { return bson_mod.encode(doc); }
+function decode_bson(buf, off = 0) { return bson_mod.decode(buf, off); }

@@ -1,0 +1,85 @@
+function build(opts, connect_fn) {
+    var max = 10;
+    if (opts.max != null) { max = opts.max; }
+
+    var conn_opts = {};
+    var keys = opts.keys();
+    var i = 0;
+    while (i < keys.length) {
+        if (keys[i] != "max") { conn_opts[keys[i]] = opts[keys[i]]; }
+        i = i + 1;
+    }
+
+    var clients = [];
+    var idle    = [];
+    var waiters = [];
+    var closed  = false;
+
+    function on_release(c) {}
+
+    function acquire() {
+        return Future(function (resolve, reject) {
+            if (closed) { reject("mongo: pool is closed"); return; }
+            if (idle.length > 0) {
+                resolve(idle.pop());
+                return;
+            }
+            if (clients.length < max) {
+                connect_fn(conn_opts).next(
+                    function (c) { clients.push(c); resolve(c); },
+                    reject);
+                return;
+            }
+            waiters.push({ resolve: resolve, reject: reject });
+        });
+    }
+
+    on_release = function (c) {
+        if (closed) { c.close(); return; }
+        if (waiters.length > 0) {
+            var w = waiters[0];
+            waiters = waiters.slice(1);
+            w.resolve(c);
+            return;
+        }
+        idle.push(c);
+    };
+
+    function run(fn) {
+        return Future(function (resolve, reject) {
+            acquire().next(function (c) {
+                var ran;
+                try { ran = fn(c); }
+                catch (e) { on_release(c); reject(e); return; }
+                if (ran != null and type(ran) == "future") {
+                    ran.next(
+                        function (v) { on_release(c); resolve(v); },
+                        function (e) { on_release(c); reject(e); });
+                } else {
+                    on_release(c);
+                    resolve(ran);
+                }
+            }, reject);
+        });
+    }
+
+    return {
+        run:       run,
+        size:      function () { return clients.length; },
+        idle_size: function () { return idle.length;    },
+
+        close: function () {
+            if (closed) { return; }
+            closed = true;
+            var i = 0;
+            while (i < idle.length) { idle[i].close(); i = i + 1; }
+            idle = [];
+            i = 0;
+            while (i < waiters.length) {
+                waiters[i].reject("mongo: pool is closed");
+                i = i + 1;
+            }
+            waiters = [];
+        }
+    };
+}

@@ -1,0 +1,59 @@
+import "./bits.bnl" as bits;
+import "./bson.bnl" as bson;
+
+var OP_MSG = 2013;
+
+function _u32le(n) {
+    return chr(bits.byte_of(n, 0)) + chr(bits.byte_of(n, 1))
+         + chr(bits.byte_of(n, 2)) + chr(bits.byte_of(n, 3));
+}
+
+function _read_u32le(buf, off) {
+    return buf.byte_at(off)
+         + buf.byte_at(off + 1) * 256
+         + buf.byte_at(off + 2) * 65536
+         + buf.byte_at(off + 3) * 16777216;
+}
+
+function _read_i32le(buf, off) {
+    var u = _read_u32le(buf, off);
+    if (u >= 2147483648) { return u - 4294967296; }
+    return u;
+}
+
+function build(cmd_doc, request_id) {
+    var body = _u32le(0)               // flag bits — none set
+             + chr(0)                  // section type 0
+             + bson.encode(cmd_doc);
+    var size = 16 + body.byte_length;
+    return _u32le(size)
+         + _u32le(request_id)
+         + _u32le(0)                    // responding to (0 = client→server)
+         + _u32le(OP_MSG)
+         + body;
+}
+
+function take(buf) {
+    if (buf.byte_length < 16) { return null; }
+    var size = _read_i32le(buf, 0);
+    if (size < 16 or size > 48000000) {
+        throw "wire: implausible frame size " + str(size);
+    }
+    if (buf.byte_length < size) { return null; }
+
+    var responding_to = _read_i32le(buf, 8);
+    var opcode        = _read_i32le(buf, 12);
+    if (opcode != OP_MSG) {
+        throw "wire: unexpected opcode " + str(opcode) + " (expected OP_MSG 2013)";
+    }
+    var section_type = buf.byte_at(20);
+    if (section_type != 0) {
+        throw "wire: unsupported section type " + str(section_type);
+    }
+    var doc_r = bson.decode(buf, 21);
+    return {
+        responding_to: responding_to,
+        doc:           doc_r[0],
+        consumed:      size
+    };
+}

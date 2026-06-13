@@ -1,0 +1,40 @@
+import "crypto"     as crypto;
+import "time"       as time;
+import "math"       as math;
+import "./bits.bnl" as bits;
+
+var _proc_rand = crypto.random_bytes(5);
+
+var _counter_seed = crypto.random_bytes(3);
+var _counter = _counter_seed.byte_at(0) * 65536
+             + _counter_seed.byte_at(1) * 256
+             + _counter_seed.byte_at(2);
+
+function _hex(b) {
+    var hexchars = "0123456789abcdef";
+    return hexchars.byte_slice(math.floor(b / 16), math.floor(b / 16) + 1)
+         + hexchars.byte_slice(b % 16, b % 16 + 1);
+}
+
+function _bytes_to_hex(bytes) {
+    var out = "";
+    var i = 0;
+    while (i < bytes.byte_length) {
+        out = out + _hex(bytes.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+function new_oid() {
+    var secs = math.floor(time.now() / 1000);
+    var ts = chr(bits.byte_of(secs, 3))
+           + chr(bits.byte_of(secs, 2))
+           + chr(bits.byte_of(secs, 1))
+           + chr(bits.byte_of(secs, 0));
+    _counter = (_counter + 1) % 16777216;
+    var ctr = chr(bits.byte_of(_counter, 2))
+            + chr(bits.byte_of(_counter, 1))
+            + chr(bits.byte_of(_counter, 0));
+    return { "$oid": _bytes_to_hex(ts + _proc_rand + ctr) };
+}

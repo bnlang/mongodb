@@ -1,0 +1,63 @@
+import "./state.bnl"      as state_mod;
+import "./collection.bnl" as col_mod;
+
+function run_command(st, db_name, cmd) {
+    return Future(function (resolve, reject) {
+        if (st.state == state_mod.STATE_CLOSED) {
+            reject("mongo: connection is closed");
+            return;
+        }
+        if (st.state != state_mod.STATE_IDLE) {
+            reject("mongo: another command is in flight (state=" + st.state + ")");
+            return;
+        }
+        cmd["$db"]  = db_name;
+        st.state    = state_mod.STATE_COMMAND;
+        st.resolve  = resolve;
+        st.reject   = reject;
+        state_mod.send(st, cmd);
+    });
+}
+
+function build_db(st, name) {
+    return {
+        name: name,
+
+        collection: function (col_name) {
+            return col_mod.build(st, name, col_name);
+        },
+
+        run_command: function (cmd) {
+            return run_command(st, name, cmd);
+        },
+
+        list_collections: function () {
+            return run_command(st, name, { listCollections: 1 })
+                .next(function (reply) { return reply.cursor.firstBatch; });
+        },
+
+        drop: function () {
+            return run_command(st, name, { dropDatabase: 1 });
+        }
+    };
+}
+
+function build_client(st) {
+    return {
+        db: function (name) { return build_db(st, name); },
+
+        run_command: function (db_name, cmd) { return run_command(st, db_name, cmd); },
+
+        server_info: function () { return st.server_info; },
+
+        ping: function () {
+            return run_command(st, "admin", { ping: 1 });
+        },
+
+        close: function () {
+            if (st.state == state_mod.STATE_CLOSED) { return; }
+            st.state = state_mod.STATE_CLOSED;
+            st.conn.close();
+        }
+    };
+}

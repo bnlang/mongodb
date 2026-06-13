@@ -1,0 +1,149 @@
+import "./wire.bnl"   as wire;
+import "./state.bnl"  as state;
+import "./scram.bnl"  as scram;
+
+function _auth_db(st) {
+    var db = st.opts.auth_source;
+    if (db == null) { db = "admin"; }
+    return db;
+}
+
+function _is_zero(v) {
+    if (v == 0)   { return true; }
+    if (v == 0.0) { return true; }
+    return false;
+}
+
+function _surface_server_error(st, doc) {
+    var rj = st.reject;
+    st.resolve = null;
+    st.reject  = null;
+    st.state   = state.STATE_IDLE;
+    var msg = doc.errmsg;
+    if (msg == null) { msg = "unknown server error"; }
+    rj({
+        code:     doc.code,
+        codeName: doc.codeName,
+        message:  msg
+    });
+}
+
+function handle_reply(st, frame) {
+    var doc = frame.doc;
+    if (_is_zero(doc.ok)) { _surface_server_error(st, doc); return; }
+
+    if (st.state == state.STATE_HELLO) {
+        st.server_info = doc;
+
+        var user = st.opts.user;
+        var pw   = st.opts.password;
+        if (user == null or user == "") {
+            st.state = state.STATE_IDLE;
+            var r = st.resolve;
+            st.resolve = null;
+            st.reject  = null;
+            r(true);
+            return;
+        }
+        if (pw == null) { pw = ""; }
+        st.scram = scram.new_session(user, pw);
+        var first = scram.client_first(st.scram);
+        state.send(st, {
+            saslStart:  1,
+            mechanism:  "SCRAM-SHA-256",
+            payload:    { "$binary": first, "$subtype": 0 },
+            "$db":      _auth_db(st)
+        });
+        st.state = state.STATE_SCRAM_START;
+        return;
+    }
+
+    if (st.state == state.STATE_SCRAM_START) {
+        st.conversation_id = doc.conversationId;
+        var server_first   = doc.payload["$binary"];
+        var fin            = scram.client_final(st.scram, server_first);
+        state.send(st, {
+            saslContinue:   1,
+            conversationId: st.conversation_id,
+            payload:        { "$binary": fin, "$subtype": 0 },
+            "$db":          _auth_db(st)
+        });
+        st.state = state.STATE_SCRAM_CONTINUE;
+        return;
+    }
+
+    if (st.state == state.STATE_SCRAM_CONTINUE) {
+        var server_final = doc.payload["$binary"];
+        scram.verify_server_final(st.scram, server_final);
+        if (doc.done == true) {
+            st.scram = null;
+            st.state = state.STATE_IDLE;
+            var r = st.resolve;
+            st.resolve = null;
+            st.reject  = null;
+            r(true);
+            return;
+        }
+        state.send(st, {
+            saslContinue:   1,
+            conversationId: st.conversation_id,
+            payload:        { "$binary": "", "$subtype": 0 },
+            "$db":          _auth_db(st)
+        });
+        st.state = state.STATE_SCRAM_FINISH;
+        return;
+    }
+
+    if (st.state == state.STATE_SCRAM_FINISH) {
+        st.scram = null;
+        st.state = state.STATE_IDLE;
+        var r = st.resolve;
+        st.resolve = null;
+        st.reject  = null;
+        r(true);
+        return;
+    }
+
+    if (st.state == state.STATE_COMMAND) {
+        var r = st.resolve;
+        st.resolve = null;
+        st.reject  = null;
+        st.state   = state.STATE_IDLE;
+        r(doc);
+        return;
+    }
+
+    if (st.state == state.STATE_CLOSED) { return; }
+    throw "mongo: frame arrived in unexpected state '" + st.state + "'";
+}
+
+function on_data(st, chunk) {
+    st.buf = st.buf + chunk;
+    while (true) {
+        var frame = wire.take(st.buf);
+        if (frame == null) { return; }
+        st.buf = st.buf.byte_slice(frame.consumed);
+        try {
+            handle_reply(st, frame);
+        } catch (e) {
+            if (st.reject != null) {
+                var rj = st.reject;
+                st.resolve = null;
+                st.reject  = null;
+                rj(e);
+            } else {
+                throw e;
+            }
+        }
+    }
+}
+
+function on_end(st) {
+    st.state = state.STATE_CLOSED;
+    if (st.reject != null) {
+        var rj = st.reject;
+        st.resolve = null;
+        st.reject  = null;
+        rj("mongo: connection closed by server");
+    }
+}

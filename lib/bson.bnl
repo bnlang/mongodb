@@ -1,0 +1,368 @@
+import "math"        as math;
+import "./bits.bnl" as bits;
+
+function _u32le(n) {
+    return chr(bits.byte_of(n, 0)) + chr(bits.byte_of(n, 1))
+         + chr(bits.byte_of(n, 2)) + chr(bits.byte_of(n, 3));
+}
+
+function _read_u32le(buf, off) {
+    return buf.byte_at(off)
+         + buf.byte_at(off + 1) * 256
+         + buf.byte_at(off + 2) * 65536
+         + buf.byte_at(off + 3) * 16777216;
+}
+
+function _read_i32le(buf, off) {
+    var u = _read_u32le(buf, off);
+    if (u >= 2147483648) { return u - 4294967296; }
+    return u;
+}
+
+function _i64le(n) {
+    if (n >= 0) {
+        var lo = n % 4294967296;
+        var hi = math.floor(n / 4294967296);
+        return _u32le(lo) + _u32le(hi);
+    }
+    var abs    = -n;
+    var abs_lo = abs % 4294967296;
+    var abs_hi = math.floor(abs / 4294967296);
+    var lo;
+    var hi;
+    if (abs_lo == 0) { lo = 0;                hi = 4294967296 - abs_hi; }
+    else             { lo = 4294967296 - abs_lo; hi = 4294967295 - abs_hi; }
+    return _u32le(lo) + _u32le(hi);
+}
+
+function _read_i64le(buf, off) {
+    var lo = _read_u32le(buf, off);
+    var hi = _read_u32le(buf, off + 4);
+    if (hi >= 2147483648) {
+        var inv_lo = 4294967295 - lo;
+        var inv_hi = 4294967295 - hi;
+        return -(inv_lo + 1 + inv_hi * 4294967296);
+    }
+    return lo + hi * 4294967296;
+}
+
+function _f64le(n) {
+    if (n == 0) {
+        if (1 / n < 0) {     // -0.0
+            return chr(0) + chr(0) + chr(0) + chr(0)
+                 + chr(0) + chr(0) + chr(0) + chr(128);
+        }
+        return _u32le(0) + _u32le(0);
+    }
+    if (math.is_nan(n)) {
+        // Quiet NaN: 0x7ff8000000000000
+        return _u32le(0) + _u32le(2146959360);
+    }
+    if (!math.is_finite(n)) {
+        if (n > 0) { return _u32le(0) + _u32le(2146435072); }      // +inf
+        return _u32le(0) + _u32le(4293918720);                     // -inf
+    }
+    var sign = 0;
+    if (n < 0) { sign = 1; n = -n; }
+
+    var e = math.floor(math.log2(n));
+    var pe = math.pow(2, e);
+    if (n < pe)         { e = e - 1; pe = pe / 2; }
+    if (n >= pe * 2)    { e = e + 1; pe = pe * 2; }
+
+    var biased = e + 1023;
+    if (biased <= 0) {
+        return _u32le(0) + _u32le(sign * 2147483648);
+    }
+    if (biased >= 2047) {
+        return _u32le(0) + _u32le(sign * 2147483648 + 2146435072);
+    }
+    var mantissa = math.floor((n / pe - 1) * math.pow(2, 52));
+    if (mantissa < 0)                          { mantissa = 0; }
+    if (mantissa >= math.pow(2, 52))           { mantissa = math.pow(2, 52) - 1; }
+
+    var m_lo = mantissa % 4294967296;
+    var m_hi = math.floor(mantissa / 4294967296);        // 20 bits
+    var upper = sign * 2147483648 + biased * 1048576 + m_hi;
+    return _u32le(m_lo) + _u32le(upper);
+}
+
+function _read_f64le(buf, off) {
+    var lo    = _read_u32le(buf, off);
+    var upper = _read_u32le(buf, off + 4);
+
+    var sign     = 0;
+    if (upper >= 2147483648) { sign = 1; upper = upper - 2147483648; }
+    var biased   = math.floor(upper / 1048576);          // 11 bits
+    var m_hi     = upper % 1048576;                      // 20 bits
+    var mantissa = m_hi * 4294967296 + lo;
+
+    if (biased == 0) {
+        if (mantissa == 0) {
+            if (sign == 1) { return 0 - 0; }
+            return 0;
+        }
+        if (sign == 1) { return 0 - 0; }
+        return 0;
+    }
+    if (biased == 2047) {
+        if (mantissa == 0) {
+            if (sign == 1) { return 0 - math.pow(2, 1024); }    // -Inf (overflows)
+            return math.pow(2, 1024);
+        }
+        // NaN
+        return math.pow(2, 1024) - math.pow(2, 1024);
+    }
+    var value = (1 + mantissa / math.pow(2, 52)) * math.pow(2, biased - 1023);
+    if (sign == 1) { return -value; }
+    return value;
+}
+
+function _cstr(s)            { return s + chr(0); }
+function _read_cstr(buf, off) {
+    var i = off;
+    while (i < buf.byte_length and buf.byte_at(i) != 0) { i = i + 1; }
+    return [buf.byte_slice(off, i), i + 1];
+}
+
+function _str(s) {
+    return _u32le(s.byte_length + 1) + s + chr(0);
+}
+function _read_str(buf, off) {
+    var len = _read_i32le(buf, off);
+    var s   = buf.byte_slice(off + 4, off + 4 + len - 1);
+    return [s, off + 4 + len];
+}
+
+function _looks_like_oid(m)        { return m.keys().length == 1 and m["$oid"]       != null; }
+function _looks_like_date(m)       { return m.keys().length == 1 and m["$date"]      != null; }
+function _looks_like_timestamp(m)  { return m.keys().length == 1 and m["$timestamp"] != null; }
+function _looks_like_min_key(m)    { return m.keys().length == 1 and m["$minKey"]    != null; }
+function _looks_like_max_key(m)    { return m.keys().length == 1 and m["$maxKey"]    != null; }
+function _looks_like_long(m)       { return m.keys().length == 1 and m["$numberLong"]    != null; }
+function _looks_like_decimal(m)    { return m.keys().length == 1 and m["$numberDecimal"] != null; }
+
+function _looks_like_binary(m) {
+    if (m["$binary"] == null) { return false; }
+    var ks = m.keys();
+    if (ks.length == 1)             { return true; }
+    if (ks.length == 2 and m["$subtype"] != null) { return true; }
+    return false;
+}
+
+function _looks_like_regex(m) {
+    if (m["$regex"] == null) { return false; }
+    var ks = m.keys();
+    if (ks.length == 1) { return true; }
+    if (ks.length == 2 and m["$options"] != null) { return true; }
+    return false;
+}
+
+function _digits_to_i64_bytes(digits) {
+    var neg = false;
+    var i = 0;
+    if (digits.byte_at(0) == 45) { neg = true; i = 1; }      // '-'
+    var n = 0;
+    while (i < digits.byte_length) {
+        var d = digits.byte_at(i) - 48;                       // '0'
+        if (d < 0 or d > 9) { throw "bson: $numberLong contains non-digit: " + digits; }
+        n = n * 10 + d;
+        i = i + 1;
+    }
+    if (neg) { n = -n; }
+    return _i64le(n);
+}
+
+function _encode_value(v) {
+    if (v == null)         { return [10, ""]; }
+    if (type(v) == "bool") {
+        if (v) { return [8, chr(1)]; }
+        return [8, chr(0)];
+    }
+    if (type(v) == "number") {
+        var ipart = v - (v % 1);
+        if (ipart == v and !math.is_nan(v) and math.is_finite(v)) {
+            if (v >= -2147483648 and v <= 2147483647) {
+                var u = v;
+                if (u < 0) { u = u + 4294967296; }
+                return [16, _u32le(u)];
+            }
+            if (v >= -9007199254740991 and v <= 9007199254740991) {
+                return [18, _i64le(v)];
+            }
+        }
+        return [1, _f64le(v)];
+    }
+    if (type(v) == "string") { return [2, _str(v)]; }
+    if (type(v) == "list") {
+        var doc = {};
+        var i = 0;
+        while (i < v.length) { doc[str(i)] = v[i]; i = i + 1; }
+        return [4, encode(doc)];
+    }
+    if (type(v) == "map") {
+        if (_looks_like_oid(v)) {
+            var hex = v["$oid"];
+            if (type(hex) != "string" or hex.byte_length != 24) {
+                throw "bson: $oid must be a 24-character hex string";
+            }
+            return [7, _hex_to_bytes(hex)];
+        }
+        if (_looks_like_date(v))      { return [9,  _i64le(v["$date"])]; }
+        if (_looks_like_long(v))      { return [18, _digits_to_i64_bytes(v["$numberLong"])]; }
+        if (_looks_like_min_key(v))   { return [255, ""]; }      // 0xFF
+        if (_looks_like_max_key(v))   { return [127, ""]; }      // 0x7F
+        if (_looks_like_binary(v)) {
+            var data    = v["$binary"];
+            var subtype = 0;
+            if (v["$subtype"] != null) { subtype = v["$subtype"]; }
+            return [5, _u32le(data.byte_length) + chr(subtype) + data];
+        }
+        if (_looks_like_regex(v)) {
+            var opts = "";
+            if (v["$options"] != null) { opts = v["$options"]; }
+            return [11, _cstr(v["$regex"]) + _cstr(opts)];
+        }
+        if (_looks_like_timestamp(v)) {
+            var ts = v["$timestamp"];
+            return [17, _u32le(ts["i"]) + _u32le(ts["t"])];
+        }
+        if (_looks_like_decimal(v)) {
+            var raw = v["$numberDecimal"];
+            if (type(raw) == "string" and raw.byte_length == 16) {
+                return [19, raw];
+            }
+            throw "bson: encoding string-form $numberDecimal is not supported in v1; "
+                + "pass a 16-byte $numberDecimal value (decoded form) instead";
+        }
+        return [3, encode(v)];
+    }
+    throw "bson: cannot encode value of type " + type(v);
+}
+
+function _hex_to_bytes(hex) {
+    var out = "";
+    var i = 0;
+    while (i < hex.byte_length) {
+        var hi = _hex_nibble(hex.byte_at(i));
+        var lo = _hex_nibble(hex.byte_at(i + 1));
+        out = out + chr(hi * 16 + lo);
+        i = i + 2;
+    }
+    return out;
+}
+function _hex_nibble(b) {
+    if (b >= 48 and b <= 57)  { return b - 48;       }       // 0-9
+    if (b >= 97 and b <= 102) { return 10 + b - 97;  }       // a-f
+    if (b >= 65 and b <= 70)  { return 10 + b - 65;  }       // A-F
+    throw "bson: invalid hex digit";
+}
+function _bytes_to_hex(bytes) {
+    var hexchars = "0123456789abcdef";
+    var out = "";
+    var i = 0;
+    while (i < bytes.byte_length) {
+        var b = bytes.byte_at(i);
+        out = out + hexchars.byte_slice(math.floor(b / 16), math.floor(b / 16) + 1)
+                  + hexchars.byte_slice(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+function encode(doc) {
+    if (type(doc) != "map") { throw "bson.encode: expected a map, got " + type(doc); }
+    var body = "";
+    var keys = doc.keys();
+    var i = 0;
+    while (i < keys.length) {
+        var name = keys[i];
+        var tp   = _encode_value(doc[name]);
+        body = body + chr(tp[0]) + _cstr(name) + tp[1];
+        i = i + 1;
+    }
+    // Total size = 4 (size field) + body + 1 (terminator) bytes.
+    return _u32le(body.byte_length + 5) + body + chr(0);
+}
+
+var _MAX_SAFE_INT =  9007199254740991;
+var _MIN_SAFE_INT = -9007199254740991;
+
+function decode(buf, off = 0) {
+    var size = _read_i32le(buf, off);
+    var end  = off + size;
+    var i    = off + 4;
+    var out  = {};
+    while (i < end - 1) {
+        var tag = buf.byte_at(i);
+        i = i + 1;
+        var name_r = _read_cstr(buf, i);
+        var name   = name_r[0];
+        i = name_r[1];
+        var step = _decode_value(buf, i, tag);
+        out[name] = step[0];
+        i = step[1];
+    }
+    if (buf.byte_at(end - 1) != 0) { throw "bson: missing terminator at " + str(end - 1); }
+    return [out, end];
+}
+
+function _decode_value(buf, off, tag) {
+    if (tag == 1)  { return [_read_f64le(buf, off), off + 8]; }
+    if (tag == 2)  { return _read_str(buf, off); }
+    if (tag == 3)  {
+        var r = decode(buf, off);
+        return [r[0], r[1]];
+    }
+    if (tag == 4)  {
+        var r   = decode(buf, off);
+        var arr = [];
+        var keys = r[0].keys();
+        var i = 0;
+        while (i < keys.length) {
+            arr.push(r[0][str(i)]);
+            i = i + 1;
+        }
+        return [arr, r[1]];
+    }
+    if (tag == 5) {
+        var len     = _read_i32le(buf, off);
+        var subtype = buf.byte_at(off + 4);
+        var data    = buf.byte_slice(off + 5, off + 5 + len);
+        return [{ "$binary": data, "$subtype": subtype }, off + 5 + len];
+    }
+    if (tag == 7)  {
+        var oid_bytes = buf.byte_slice(off, off + 12);
+        return [{ "$oid": _bytes_to_hex(oid_bytes) }, off + 12];
+    }
+    if (tag == 8)  { return [buf.byte_at(off) != 0, off + 1]; }
+    if (tag == 9)  {
+        // datetime ms — preserve as marker for symmetric round-trip
+        return [{ "$date": _read_i64le(buf, off) }, off + 8];
+    }
+    if (tag == 10) { return [null, off]; }
+    if (tag == 11) {
+        var p = _read_cstr(buf, off);
+        var o = _read_cstr(buf, p[1]);
+        return [{ "$regex": p[0], "$options": o[0] }, o[1]];
+    }
+    if (tag == 16) { return [_read_i32le(buf, off), off + 4]; }
+    if (tag == 17) {
+        var incr = _read_u32le(buf, off);
+        var secs = _read_u32le(buf, off + 4);
+        return [{ "$timestamp": { "t": secs, "i": incr } }, off + 8];
+    }
+    if (tag == 18) {
+        var n = _read_i64le(buf, off);
+        if (n > _MAX_SAFE_INT or n < _MIN_SAFE_INT) {
+            return [{ "$numberLong": str(n) }, off + 8];
+        }
+        return [n, off + 8];
+    }
+    if (tag == 19) {
+        return [{ "$numberDecimal": buf.byte_slice(off, off + 16) }, off + 16];
+    }
+    if (tag == 127) { return [{ "$maxKey": 1 }, off]; }
+    if (tag == 255) { return [{ "$minKey": 1 }, off]; }
+    throw "bson: unsupported element type 0x" + str(tag);
+}

@@ -1,0 +1,142 @@
+import "math" as math;
+
+function _hex_nibble(b) {
+    if (b >= 48 and b <= 57)  { return b - 48;       }
+    if (b >= 97 and b <= 102) { return 10 + b - 97;  }
+    if (b >= 65 and b <= 70)  { return 10 + b - 65;  }
+    return -1;
+}
+
+function _url_decode(s) {
+    var out = "";
+    var i = 0;
+    while (i < s.byte_length) {
+        var b = s.byte_at(i);
+        if (b == 37 and i + 2 < s.byte_length) {       // '%'
+            var hi = _hex_nibble(s.byte_at(i + 1));
+            var lo = _hex_nibble(s.byte_at(i + 2));
+            if (hi >= 0 and lo >= 0) {
+                out = out + chr(hi * 16 + lo);
+                i = i + 3;
+                continue;
+            }
+        }
+        out = out + chr(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+function _index_of_byte(s, byte, from) {
+    var i = from;
+    while (i < s.byte_length) {
+        if (s.byte_at(i) == byte) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+function _parse_query(q) {
+    var out = {};
+    var i = 0;
+    while (i < q.byte_length) {
+        var amp = _index_of_byte(q, 38, i);            // '&'
+        var end;
+        if (amp < 0) { end = q.byte_length; } else { end = amp; }
+        var eq = _index_of_byte(q, 61, i);             // '='
+        if (eq < 0 or eq >= end) {
+            out[q.byte_slice(i, end)] = "";
+        } else {
+            var k = q.byte_slice(i, eq);
+            var v = _url_decode(q.byte_slice(eq + 1, end));
+            out[k] = v;
+        }
+        i = end + 1;
+    }
+    return out;
+}
+
+function _truthy(s) {
+    if (s == null)    { return false; }
+    if (s == "true")  { return true;  }
+    if (s == "1")     { return true;  }
+    if (s == "yes")   { return true;  }
+    return false;
+}
+
+function parse(uri) {
+    if (type(uri) != "string") { throw "mongo.uri: expected a string"; }
+    var prefix = "mongodb://";
+    if (uri.byte_length < prefix.byte_length
+        or uri.byte_slice(0, prefix.byte_length) != prefix) {
+        if (uri.byte_length >= 14
+            and uri.byte_slice(0, 14) == "mongodb+srv://") {
+            throw "mongo.uri: mongodb+srv:// (SRV discovery) is not supported in v0.1; "
+                + "resolve the SRV record yourself and pass mongodb://host:port/...";
+        }
+        throw "mongo.uri: must start with mongodb:// — got: " + uri;
+    }
+    var rest = uri.byte_slice(prefix.byte_length, uri.byte_length);
+
+    var qi    = _index_of_byte(rest, 63, 0);           // '?'
+    var query = {};
+    if (qi >= 0) {
+        query = _parse_query(rest.byte_slice(qi + 1, rest.byte_length));
+        rest  = rest.byte_slice(0, qi);
+    }
+
+    var slash = _index_of_byte(rest, 47, 0);           // '/'
+    var db    = null;
+    if (slash >= 0) {
+        var path = rest.byte_slice(slash + 1, rest.byte_length);
+        if (path.byte_length > 0) { db = _url_decode(path); }
+        rest = rest.byte_slice(0, slash);
+    }
+
+    var at   = _index_of_byte(rest, 64, 0);            // '@'
+    var user = null;
+    var pass = null;
+    if (at >= 0) {
+        var ui    = rest.byte_slice(0, at);
+        var colon = _index_of_byte(ui, 58, 0);         // ':'
+        if (colon >= 0) {
+            user = _url_decode(ui.byte_slice(0, colon));
+            pass = _url_decode(ui.byte_slice(colon + 1, ui.byte_length));
+        } else {
+            user = _url_decode(ui);
+        }
+        rest = rest.byte_slice(at + 1, rest.byte_length);
+    }
+
+    var comma = _index_of_byte(rest, 44, 0);           // ','
+    if (comma >= 0) { rest = rest.byte_slice(0, comma); }
+    var host;
+    var port = 27017;
+    var hc = _index_of_byte(rest, 58, 0);              // ':'
+    if (hc >= 0) {
+        host = rest.byte_slice(0, hc);
+        port = math.floor(to_number(rest.byte_slice(hc + 1, rest.byte_length)));
+    } else {
+        host = rest;
+    }
+    if (host.byte_length == 0) { host = "127.0.0.1"; }
+
+    var auth_source = query["authSource"];
+    if (auth_source == null and db != null) { auth_source = db; }
+
+    var ssl = false;
+    if (_truthy(query["tls"]) or _truthy(query["ssl"])) { ssl = true; }
+    var ssl_verify = true;
+    if (_truthy(query["tlsAllowInvalidCertificates"])) { ssl_verify = false; }
+
+    return {
+        host:        host,
+        port:        port,
+        user:        user,
+        password:    pass,
+        database:    db,
+        auth_source: auth_source,
+        ssl:         ssl,
+        ssl_verify:  ssl_verify
+    };
+}

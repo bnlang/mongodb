@@ -1,0 +1,12 @@
+import "math" as math;
+
+function byte_of(n, i) {
+    var k = 1;
+    var j = 0;
+    while (j < i) { k = k * 256; j = j + 1; }
+    return math.floor(n / k) % 256;
+}
+
+function has_mask(n, mask) {
+    return math.floor(n / mask) % 2 == 1;
+}

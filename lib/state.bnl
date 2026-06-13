@@ -1,0 +1,32 @@
+import "./wire.bnl" as wire;
+
+var STATE_HELLO           = "hello";            // awaiting initial hello response
+var STATE_SCRAM_START     = "scram_start";      // awaiting saslStart response
+var STATE_SCRAM_CONTINUE  = "scram_continue";   // awaiting saslContinue response
+var STATE_SCRAM_FINISH    = "scram_finish";     // awaiting final empty-payload ack
+var STATE_IDLE            = "idle";             // ready to accept a command
+var STATE_COMMAND         = "command";          // command in flight
+var STATE_CLOSED          = "closed";
+
+function new_conn_state(conn, opts) {
+    return {
+        conn:               conn,
+        opts:               opts,
+        buf:                "",
+        state:              STATE_HELLO,
+        next_request_id:    1,
+        resolve:            null,
+        reject:             null,
+        scram:              null,
+        conversation_id:    null,
+        is_secure:          false,
+        server_info:        null
+    };
+}
+
+function send(st, cmd) {
+    var id = st.next_request_id;
+    st.next_request_id = id + 1;
+    st.conn.write(wire.build(cmd, id));
+    return id;
+}
